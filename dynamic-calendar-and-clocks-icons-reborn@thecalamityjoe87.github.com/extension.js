@@ -126,11 +126,9 @@ function loadSettings() {
     let textureCache = St.TextureCache.get_default();
     textureHandler = textureCache.connect('icon-theme-changed', () => {
         loadTheme();
-        weatherClient.emit('changed');
     });
     handlers.push(settings.connect('changed::theme', () => {
         loadTheme();
-        weatherClient.emit('changed');
     }));
     handlers.push(settings.connect('changed::calendar', () => {
         enableCalendar = settings.get_boolean('calendar');
@@ -273,6 +271,10 @@ async function loadTheme() {
     context.get_theme().load_stylesheet(stylesheetFile);
     path = themePath;
     loadSurfaces();
+    // Weather has no periodic repaint of its own. Refresh only once the
+    // asynchronous theme read and its assets are ready.
+    if (weatherClient)
+        weatherClient.emit('changed');
 }
 
 let calendar, calendar48, symbolicCalendar, clocks, symbolicClocks;
@@ -359,6 +361,10 @@ function newWeatherIcon(iconSize) {
     icon.handler = weatherClient.connect('changed', () => {
         repaintWeather(icon);
     });
+    icon.mapHandler = icon.connect('notify::mapped', () => {
+        if (icon.mapped)
+            repaintWeather(icon);
+    });
     icon.requestedIconSize = iconSize;
     if(iconSize != -1) {
         let context = St.ThemeContext.get_for_stage(global.stage);
@@ -392,6 +398,10 @@ function newWeatherIconWithoutBackground(iconSize) {
     icon.handler = weatherClient.connect('changed', () => {
         repaintWeatherWithoutBackground(icon);
     });
+    icon.mapHandler = icon.connect('notify::mapped', () => {
+        if (icon.mapped)
+            repaintWeatherWithoutBackground(icon);
+    });
     icon.set_icon_size(iconSize);
     icon.timeout = GLib.timeout_add(0, 0, () => {
         repaintWeatherWithoutBackground(icon);
@@ -405,7 +415,6 @@ function newWeatherIconWithoutBackground(iconSize) {
 function disposeIcon(icon) {
     GLib.source_remove(icon.timeout);
     icon.disconnect(icon.handler);
-    icon.disconnect(icon.stageViewsChangedHandler);
     icon.disconnect(icon.destroyHandler);
 }
 
@@ -414,19 +423,13 @@ function disposeWeatherIcon(icon) {
         GLib.source_remove(icon.timeout);
     }
     weatherClient.disconnect(icon.handler);
-    icon.disconnect(icon.stageViewsChangedHandler);
+    icon.disconnect(icon.mapHandler);
     icon.disconnect(icon.destroyHandler);
 }
 
 function addIconToArray(icon, disposeFunc, array) {
-    icon.stageViewsChangedHandler =
-    icon.connect('stage-views-changed', () => {
-        if(icon.get_stage() == null
-        && !(icon.has_style_class_name('icon-dropshadow')
-        && icon.requestedIconSize == 32)) {
-            icon.destroy();
-        }
-    });
+    // Shell owns these actors. Folder previews can be detached/reparented
+    // while still in use; leaving the stage does not end their lifetime.
     icon.destroyHandler = icon.connect('destroy', () => {
         disposeFunc(icon);
         array.splice(array.indexOf(icon), 1);
@@ -892,7 +895,7 @@ function repaintSymbolicWeather(icon) {
 }
 
 function repaintWeatherWithoutBackground(icon) {
-    if(icon.get_stage() == null) return;
+    if(icon.get_stage() == null || !themeData) return;
     if(icon.get_theme_node().get_icon_style() == 2) {
         repaintSymbolicWeatherWithoutBackground(icon);
         return;
@@ -958,10 +961,10 @@ function getIconSize(icon, context, scale = 1) {
 }
 
 function redisplayIcons() {
-    let controls = Main.overview._controls;
-    /*if (!controls && Main.overview._overview) {
-        controls = Main.overview._overview._controls; // Fallback for legacy GNOME versions
-    }*/
+    // Overview is a controller; current Shell versions keep the actual
+    // controls on its nested OverviewActor. Refresh on enable and disable
+    // so Shell never retains actors that destroyObjects() will dispose.
+    let controls = Main.overview._overview?._controls ?? Main.overview._controls;
 
     if (!controls) return;
 
@@ -1009,7 +1012,6 @@ function redisplayIcons() {
     textureCache.emit('icon-theme-changed');
     textureHandler = textureCache.connect('icon-theme-changed', () => {
         loadTheme();
-        weatherClient.emit('changed');
     });
 }
 
@@ -1018,13 +1020,13 @@ function destroyObjects() {
     if (stylesheetFile) {
         context.get_theme().unload_stylesheet(stylesheetFile);
     }
-    calendarClocksIcons.forEach(calendarClocksIcon => {
-        disposeIcon(calendarClocksIcon);
+    // Destroy handlers release resources and remove entries from the arrays.
+    // Iterate snapshots so removing one icon cannot skip the next one.
+    calendarClocksIcons.slice().forEach(calendarClocksIcon => {
         calendarClocksIcon.destroy();
     });
     calendarClocksIcons = [];
-    weatherIcons.forEach(weatherIcon => {
-        disposeWeatherIcon(weatherIcon);
+    weatherIcons.slice().forEach(weatherIcon => {
         weatherIcon.destroy();
     });
     weatherIcons = [];
